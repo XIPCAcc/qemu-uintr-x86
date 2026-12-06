@@ -264,7 +264,8 @@ typedef enum X86Seg {
                 | CR4_OSFXSR_MASK | CR4_OSXMMEXCPT_MASK | CR4_UMIP_MASK \
                 | CR4_LA57_MASK \
                 | CR4_FSGSBASE_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK \
-                | CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_PKE_MASK | CR4_PKS_MASK))
+                | CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_PKE_MASK | CR4_PKS_MASK \
+                | CR4_UINTR_MASK))
 
 #define DR6_BD          (1 << 13)
 #define DR6_BS          (1 << 14)
@@ -570,9 +571,11 @@ typedef enum X86Seg {
 
 #define XSTATE_DYNAMIC_MASK             (XSTATE_XTILE_DATA_MASK)
 
+#define ESA_FEATURE_XSS_BIT             0
 #define ESA_FEATURE_ALIGN64_BIT         1
 #define ESA_FEATURE_XFD_BIT             2
 
+#define ESA_FEATURE_XSS_MASK            (1U << ESA_FEATURE_XSS_BIT)
 #define ESA_FEATURE_ALIGN64_MASK        (1U << ESA_FEATURE_ALIGN64_BIT)
 #define ESA_FEATURE_XFD_MASK            (1U << ESA_FEATURE_XFD_BIT)
 
@@ -1448,6 +1451,7 @@ typedef struct ExtSaveArea {
     uint32_t feature, bits;
     uint32_t offset, size;
     uint32_t ecx;
+    bool is_supervisor; /* component is managed through IA32_XSS */
 } ExtSaveArea;
 
 #define XSAVE_STATE_AREA_COUNT (XSTATE_XTILE_DATA_BIT + 1)
@@ -1797,6 +1801,7 @@ typedef struct CPUArchState {  // 寄存器？？？
     uint16_t fpregs_format_vmstate;
 
     uint64_t xss;
+    uint64_t xss_mask; /* supervisor xfeatures supported by this CPU model */
     uint32_t umwait;
 
     TPRAccess tpr_access_type;
@@ -2379,6 +2384,9 @@ static inline uint64_t cr4_reserved_bits(CPUX86State *env)
     if (!(env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_PKS)) {
         reserved_bits |= CR4_PKS_MASK;
     }
+    if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_UINTR)) {
+        reserved_bits |= CR4_UINTR_MASK;
+    }
     return reserved_bits;
 }
 
@@ -2399,8 +2407,8 @@ static inline bool ctl_has_irq(CPUX86State *env)
 
 hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
                         int *prot);
-hwaddr get_hphys2(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
-                        int *prot);
+int x86_uintr_v2p(CPUState *cs, hwaddr vaddr, MMUAccessType access_type,
+                  hwaddr *paddr);
 #if defined(TARGET_X86_64) && \
     defined(CONFIG_USER_ONLY) && \
     defined(CONFIG_LINUX)

@@ -4544,8 +4544,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         }
     }
 }
-bool uiret_called = false;
-bool senduipi_called = false;
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
@@ -5401,14 +5399,22 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
     tcg_gen_qemu_ld_tl(t0, a0, s->mem_index, idx | MO_LE);
 }
 */
-    case 0x1c7: /* cmpxchg8b */
-        if(prefixes & PREFIX_REPZ){ // SENDUIPI
-            modrm = x86_ldub_code(env, s);
-            gen_helper_senduipi(cpu_env, tcg_const_i32(modrm));
-            senduipi_called = true;
+    case 0x1c7: /* cmpxchg8b / senduipi */
+        modrm = x86_ldub_code(env, s);
+        if ((prefixes & PREFIX_REPZ) && ((modrm >> 3) & 7) == 6 &&
+            ((modrm >> 6) & 3) == 3) { /* SENDUIPI reg */
+            TCGv_i32 reg_tmp;
+            int rm;
+
+            if (!CODE64(s) || (prefixes & PREFIX_LOCK)) {
+                goto illegal_op;
+            }
+            rm = (modrm & 7) | REX_B(s);
+            reg_tmp = tcg_const_i32(rm);
+            gen_helper_senduipi(cpu_env, reg_tmp);
+            tcg_temp_free_i32(reg_tmp);
             break;
         }
-        modrm = x86_ldub_code(env, s);
         mod = (modrm >> 6) & 3;
         switch ((modrm >> 3) & 7) {
         case 1: /* CMPXCHG8, CMPXCHG16 */
@@ -5444,6 +5450,35 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
             set_cc_op(s, CC_OP_EFLAGS);
             break;
 
+        case 3: /* XRSTORS */
+            if (!REX_W(s) || mod == 3 ||
+                (s->prefix & (PREFIX_LOCK | PREFIX_DATA |
+                              PREFIX_REPZ | PREFIX_REPNZ)) ||
+                !(s->cpuid_ext_features & CPUID_EXT_XSAVE) ||
+                !(s->cpuid_xsave_features & CPUID_XSAVE_XSAVES)) {
+                goto illegal_op;
+            }
+            gen_lea_modrm(env, s, modrm);
+            tcg_gen_concat_tl_i64(s->tmp1_i64, cpu_regs[R_EAX],
+                                  cpu_regs[R_EDX]);
+            gen_helper_xrstors(cpu_env, s->A0, s->tmp1_i64);
+            gen_update_cc_op(s);
+            gen_jmp_im(s, s->pc - s->cs_base);
+            gen_eob(s);
+            break;
+        case 5: /* XSAVES */
+            if (!REX_W(s) || mod == 3 ||
+                (s->prefix & (PREFIX_LOCK | PREFIX_DATA |
+                              PREFIX_REPZ | PREFIX_REPNZ)) ||
+                !(s->cpuid_ext_features & CPUID_EXT_XSAVE) ||
+                !(s->cpuid_xsave_features & CPUID_XSAVE_XSAVES)) {
+                goto illegal_op;
+            }
+            gen_lea_modrm(env, s, modrm);
+            tcg_gen_concat_tl_i64(s->tmp1_i64, cpu_regs[R_EAX],
+                                  cpu_regs[R_EDX]);
+            gen_helper_xsaves(cpu_env, s->A0, s->tmp1_i64);
+            break;
         case 7: /* RDSEED */
         case 6: /* RDRAND */
             if (mod != 3 ||
@@ -6705,6 +6740,7 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
                                       tcg_const_i32(s->pc - s->cs_base));
         }
         set_cc_op(s, CC_OP_EFLAGS);
+        gen_helper_uintr_check(cpu_env);
         gen_eob(s);
         break;
     case 0xe8: /* call im */
@@ -7305,6 +7341,7 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
             } else {
                 gen_helper_wrmsr(cpu_env);
                 gen_jmp_im(s, s->pc - s->cs_base);
+                gen_helper_uintr_check(cpu_env);
                 gen_eob(s);
             }
         }
@@ -7368,6 +7405,7 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
             if (LMA(s)) {
                 set_cc_op(s, CC_OP_EFLAGS);
             }
+            gen_helper_uintr_check(cpu_env);
             /* TF handling for the sysret insn is different. The TF bit is
                checked after the sysret insn completes. This allows #DB to be
                generated "as if" the syscall insn in userspace has just
@@ -7711,8 +7749,11 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
             ot = (mod != 3 ? MO_16 : s->dflag);
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 1);
             break;
-        case 0xee: /* rdpkru */
-            if(prefixes & PREFIX_REPZ){ /* CLUI */
+        case 0xee: /* rdpkru / clui */
+            if (prefixes & PREFIX_REPZ) { /* CLUI */
+                if (!CODE64(s) || (prefixes & PREFIX_LOCK)) {
+                    goto illegal_op;
+                }
                 gen_helper_clui(cpu_env);
                 break;
             }
@@ -7723,21 +7764,32 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
             gen_helper_rdpkru(s->tmp1_i64, cpu_env, s->tmp2_i32);
             tcg_gen_extr_i64_tl(cpu_regs[R_EAX], cpu_regs[R_EDX], s->tmp1_i64);
             break;
-        case 0xec:
-            if (prefixes & PREFIX_REPZ){ /* UIRET */
-                gen_helper_uiret(cpu_env);
-                uiret_called = true;
-                gen_eob(s);
+        case 0xec: /* uiret */
+            if (!(prefixes & PREFIX_REPZ) || !CODE64(s) ||
+                (prefixes & PREFIX_LOCK)) {
+                goto illegal_op;
             }
+            gen_helper_uiret(cpu_env);
+            gen_eob(s);
             break;
-        case 0xed:
-            if (prefixes & PREFIX_REPZ){ /* TESTUI */
-                qemu_log("qemu:caught 0xf30f01ed TESTUI\n"); // 改
+        case 0xed: /* testui */
+            if (!(prefixes & PREFIX_REPZ) || !CODE64(s) ||
+                (prefixes & PREFIX_LOCK)) {
+                goto illegal_op;
             }
+            gen_helper_testui(cpu_env);
+            set_cc_op(s, CC_OP_EFLAGS);
             break;
-        case 0xef: /* wrpkru */
-            if(prefixes & PREFIX_REPZ){ /* STUI */
+        case 0xef: /* wrpkru / stui */
+            if (prefixes & PREFIX_REPZ) { /* STUI */
+                if (!CODE64(s) || (prefixes & PREFIX_LOCK)) {
+                    goto illegal_op;
+                }
                 gen_helper_stui(cpu_env);
+                gen_update_cc_op(s);
+                gen_jmp_im(s, s->pc - s->cs_base);
+                gen_helper_uintr_check(cpu_env);
+                gen_eob(s);
                 break;
             }
             if (prefixes & PREFIX_LOCK) {

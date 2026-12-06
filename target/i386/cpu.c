@@ -663,14 +663,16 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #define TCG_7_0_ECX_FEATURES (CPUID_7_0_ECX_UMIP | CPUID_7_0_ECX_PKU | \
           /* CPUID_7_0_ECX_OSPKE is dynamic */ \
           CPUID_7_0_ECX_LA57 | CPUID_7_0_ECX_PKS)
+#ifdef TARGET_X86_64
 #define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_UINTR)
-// 改，让tcg认为这些特性被支持
+#else
+#define TCG_7_0_EDX_FEATURES 0
+#endif
 #define TCG_7_1_EAX_FEATURES 0
 #define TCG_APM_FEATURES 0
 #define TCG_6_EAX_FEATURES CPUID_6_EAX_ARAT
-#define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1)
-          /* missing: 改!!!，添加了CPUID_XSAVE_XSAVES
-          CPUID_XSAVE_XSAVEC, CPUID_XSAVE_XSAVES */
+#define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1 | \
+                            CPUID_XSAVE_XSAVES)
 #define TCG_14_0_ECX_FEATURES 0
 #define TCG_SGX_12_0_EAX_FEATURES 0
 #define TCG_SGX_12_0_EBX_FEATURES 0
@@ -1417,9 +1419,11 @@ ExtSaveArea x86_ext_save_areas[XSAVE_STATE_AREA_COUNT] = {
     [XSTATE_PKRU_BIT] =
           { .feature = FEAT_7_0_ECX, .bits = CPUID_7_0_ECX_PKU,
             .size = sizeof(XSavePKRU) },
-    // [XSTATE_UINTR_BIT] = // 改！！
-    //       { .feature = FEAT_7_0_EDX, .bits = CPUID_7_0_EDX_UINTR,
-    //         .size = sizeof(XSaveUINTR), .offset = 0xa90},
+    [XSTATE_UINTR_BIT] = // 改！！
+          { .feature = FEAT_7_0_EDX, .bits = CPUID_7_0_EDX_UINTR,
+            .size = sizeof(XSaveUINTR), .offset = 0xa90,
+            .ecx = ESA_FEATURE_XSS_MASK,
+            .is_supervisor = true },
     [XSTATE_XTILE_CFG_BIT] = {
         .feature = FEAT_7_0_EDX, .bits = CPUID_7_0_EDX_AMX_TILE,
         .size = sizeof(XSaveXTILECFG),
@@ -1442,6 +1446,24 @@ static uint32_t xsave_area_size(uint64_t mask)
         }
     }
     return ret;
+}
+
+/* Size of the XSAVES/XRSTORS compacted area for the given feature mask. */
+static uint32_t xsave_compacted_size(uint64_t mask)
+{
+    uint32_t size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
+    int i;
+
+    for (i = 2; i < ARRAY_SIZE(x86_ext_save_areas); i++) {
+        if (!((mask >> i) & 1)) {
+            continue;
+        }
+        if (x86_ext_save_areas[i].ecx & ESA_FEATURE_ALIGN64_MASK) {
+            size = ROUND_UP(size, 64);
+        }
+        size += x86_ext_save_areas[i].size;
+    }
+    return size;
 }
 
 static inline bool accel_uses_host_cpuid(void)
@@ -1799,10 +1821,9 @@ static const X86CPUDefinition builtin_x86_defs[] = {
             CPUID_MTRR | CPUID_CLFLUSH | CPUID_MCA |
             CPUID_PSE36,
         .features[FEAT_1_ECX] =
-            CPUID_EXT_SSE3 | CPUID_EXT_CX16,
-            // |  CPUID_EXT_XSAVE, //改
-        // .features[FEAT_7_0_EBX] = // 改
-        //     CPUID_7_0_EBX_MPX,
+            CPUID_EXT_SSE3 | CPUID_EXT_CX16 | CPUID_EXT_XSAVE, //改
+        .features[FEAT_7_0_EBX] =
+            CPUID_7_0_EBX_MPX,
         .features[FEAT_8000_0001_EDX] =
             CPUID_EXT2_LM | CPUID_EXT2_SYSCALL | CPUID_EXT2_NX,
         .features[FEAT_8000_0001_ECX] =
@@ -1810,7 +1831,7 @@ static const X86CPUDefinition builtin_x86_defs[] = {
         .features[FEAT_7_0_EDX] =
             CPUID_7_0_EDX_UINTR,  // 改
         .features[FEAT_XSAVE] = //改
-            CPUID_XSAVE_XSAVEOPT|CPUID_XSAVE_XGETBV1,
+            CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1 | CPUID_XSAVE_XSAVES,
         .xlevel = 0x8000000A,
         .model_id = "QEMU Virtual CPU version " QEMU_HW_VERSION,
     },
@@ -5514,8 +5535,10 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             break;
         }
 
+        uint64_t xsave_comps = x86_cpu_xsave_components(cpu) | env->xss_mask;
+
         if (count == 0) {
-            *ecx = xsave_area_size(x86_cpu_xsave_components(cpu));
+            *ecx = xsave_area_size(xsave_comps);
             *eax = env->features[FEAT_XSAVE_COMP_LO];
             *edx = env->features[FEAT_XSAVE_COMP_HI];
             /*
@@ -5527,13 +5550,18 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *ebx = kvm_enabled() ? *ecx : xsave_area_size(env->xcr0);
         } else if (count == 1) {
             *eax = env->features[FEAT_XSAVE];
+            *ebx = xsave_compacted_size(env->xcr0 | env->xss);
+            *ecx = env->xss_mask & 0xffffffff;
+            *edx = env->xss_mask >> 32;
         } else if (count < ARRAY_SIZE(x86_ext_save_areas)) {
-            if ((x86_cpu_xsave_components(cpu) >> count) & 1) {
+            if ((xsave_comps >> count) & 1) {
                 const ExtSaveArea *esa = &x86_ext_save_areas[count];
                 *eax = esa->size;
-                *ebx = esa->offset;
+                /* Supervisor component offsets are not architecturally valid. */
+                *ebx = esa->is_supervisor ? 0 : esa->offset;
                 *ecx = esa->ecx &
-                       (ESA_FEATURE_ALIGN64_MASK | ESA_FEATURE_XFD_MASK);
+                       (ESA_FEATURE_XSS_MASK | ESA_FEATURE_ALIGN64_MASK |
+                        ESA_FEATURE_XFD_MASK);
             }
         }
         break;
@@ -6097,15 +6125,26 @@ static void x86_cpu_enable_xsave_components(X86CPU *cpu)
     if (!(env->features[FEAT_1_ECX] & CPUID_EXT_XSAVE)) {
         env->features[FEAT_XSAVE_COMP_LO] = 0;
         env->features[FEAT_XSAVE_COMP_HI] = 0;
+        env->xss_mask = 0;
         return;
     }
 
     mask = 0;
+    env->xss_mask = 0;
     for (i = 0; i < ARRAY_SIZE(x86_ext_save_areas); i++) {
         const ExtSaveArea *esa = &x86_ext_save_areas[i];
         if (env->features[esa->feature] & esa->bits) {
-            mask |= (1ULL << i);
+            if (esa->is_supervisor) {
+                env->xss_mask |= (1ULL << i);
+            } else {
+                mask |= (1ULL << i);
+            }
         }
+    }
+
+    /* Supervisor states are only usable when XSAVES is supported. */
+    if (!(env->features[FEAT_XSAVE] & CPUID_XSAVE_XSAVES)) {
+        env->xss_mask = 0;
     }
 
     /* Only request permission for first vcpu */

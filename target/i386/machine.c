@@ -1525,6 +1525,33 @@ static const VMStateDescription vmstate_amx_xtile = {
 };
 #endif
 
+static bool uintr_needed(void *opaque)
+{
+    X86CPU *cpu = opaque;
+    CPUX86State *env = &cpu->env;
+
+    return env->uintr_rr || env->uintr_handler || env->uintr_stackadjust ||
+           env->uintr_misc || env->uintr_pd || env->uintr_tt ||
+           env->uintr_uif;
+}
+
+static const VMStateDescription vmstate_uintr = {
+    .name = "cpu/uintr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = uintr_needed,
+    .fields = (VMStateField[]) {
+        VMSTATE_UINT64(env.uintr_rr, X86CPU),
+        VMSTATE_UINT64(env.uintr_handler, X86CPU),
+        VMSTATE_UINT64(env.uintr_stackadjust, X86CPU),
+        VMSTATE_UINT64(env.uintr_misc, X86CPU),
+        VMSTATE_UINT64(env.uintr_pd, X86CPU),
+        VMSTATE_UINT64(env.uintr_tt, X86CPU),
+        VMSTATE_UINT64(env.uintr_uif, X86CPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_x86_cpu = {
     .name = "cpu",
     .version_id = 12,
@@ -1643,6 +1670,7 @@ const VMStateDescription vmstate_x86_cpu = {
         &vmstate_msr_hyperv_reenlightenment,
         &vmstate_avx512,
         &vmstate_xss,
+        &vmstate_uintr,
         &vmstate_umwait,
         &vmstate_tsc_khz,
         &vmstate_msr_smi_count,

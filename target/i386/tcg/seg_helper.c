@@ -21,9 +21,12 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/cpu-common.h"
+#include "exec/memory.h"
 #include "exec/log.h"
 #include "helper-tcg.h"
 #include "seg_helper.h"
@@ -860,95 +863,201 @@ static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
     return rsp;
 }
 
-static void switch_uif(CPUX86State *env, bool on){
-    // CPUState *cs = env_cpu(env);
-    // int prot;
-    // uint64_t upid_phyaddress = get_hphys2(cs, env->uintr_pd, MMU_DATA_LOAD, &prot);
-    // uintr_upid upid;
-    // cpu_physical_memory_rw(upid_phyaddress, &upid, 16, false);
-    if(on){
-        env->uintr_uif = 1;
-        // upid.nc.reserved1 = 1;
-    }else{
-        env->uintr_uif = 0;
-        // upid.nc.reserved1 = 0;
+static void switch_uif(CPUX86State *env, bool on)
+{
+    env->uintr_uif = on ? 1 : 0;
+}
+
+static bool uintr_insn_available(CPUX86State *env)
+{
+    return (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_UINTR) &&
+           (env->cr[4] & CR4_UINTR_MASK);
+}
+
+void helper_stui(CPUX86State *env)
+{
+    if (!uintr_insn_available(env)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
-    // cpu_physical_memory_rw(upid_phyaddress, &upid, 16, true);
-}
-
-static bool uif_enable(CPUX86State *env){
-    return env->uintr_uif != 0;
-    // CPUState *cs = env_cpu(env);
-    // int prot;
-    // uint64_t upid_phyaddress = get_hphys2(cs, env->uintr_pd, MMU_DATA_LOAD, &prot);
-    // uintr_upid upid;
-    // cpu_physical_memory_rw(upid_phyaddress, &upid, 16, false);
-    // return upid.nc.reserved1 != 0;
-}
-
-void helper_stui(CPUX86State *env){
-    qemu_log("stui core: %d\n", get_apic_id(cpu_get_current_apic()));
     switch_uif(env, true);
 }
 
-void helper_clui(CPUX86State *env){
-    qemu_log("clui core: %d\n", get_apic_id(cpu_get_current_apic()));
+void helper_clui(CPUX86State *env)
+{
+    if (!uintr_insn_available(env)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    }
     switch_uif(env, false);
 }
 
+void helper_testui(CPUX86State *env)
+{
+    if (!uintr_insn_available(env)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    }
+    /* CF := UIF; ZF, AF, OF, PF, SF := 0.  */
+    cpu_load_eflags(env, env->uintr_uif ? CC_C : 0,
+                    CC_C | CC_P | CC_A | CC_Z | CC_S | CC_O);
+}
 
-// static bool Debug = true;
-// static bool former = false;
-void helper_rrnzero(CPUX86State *env){ // 改
-    target_ulong temprsp = env->regs[R_ESP];
-    if(env->uintr_stackadjust &1){ // adjust[0] = 1
+#ifdef TARGET_X86_64
+
+static bool uintr_deliverable(CPUX86State *env)
+{
+    return (env->cr[4] & CR4_UINTR_MASK) &&
+           (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_UINTR) &&
+           env->uintr_uif &&
+           (env->hflags & HF_LMA_MASK) &&
+           (env->hflags & HF_CS64_MASK) &&
+           ((env->hflags & HF_CPL_MASK) == 3) &&
+           !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
+           env->uintr_rr != 0;
+}
+
+void helper_rrnzero(CPUX86State *env)
+{
+    target_ulong temprsp, esp;
+    uint64_t uintr_rrv;
+
+    if (env->uintr_rr == 0) {
+        return;
+    }
+
+    temprsp = env->regs[R_ESP];
+    if (env->uintr_stackadjust & 1) {
         env->regs[R_ESP] = env->uintr_stackadjust;
-    }else{
+    } else {
         env->regs[R_ESP] -= env->uintr_stackadjust;
     }
-    env->regs[R_ESP] &= ~0xfLL; /* align stack */
-    uint64_t uintr_rrv = 63 - __builtin_clzll(env->uintr_rr);
-    target_ulong esp = env->regs[R_ESP];
+    env->regs[R_ESP] &= ~0xfULL;
+
+    uintr_rrv = 63 - __builtin_clzll(env->uintr_rr);
+    esp = env->regs[R_ESP];
     PUSHQ(esp, temprsp);
-    PUSHQ(esp, env->eflags); // PUSHQ(esp, cpu_compute_eflags(env));
+    PUSHQ(esp, cpu_compute_eflags(env));
     PUSHQ(esp, env->eip);
-    PUSHQ(esp, uintr_rrv); // 64-bit push; upper 58 bits pushed as 0
-    env->uintr_rr &= ~(1 << uintr_rrv); // clear rr
+    PUSHQ(esp, uintr_rrv);
+    env->uintr_rr &= ~(1ULL << uintr_rrv);
     env->regs[R_ESP] = esp;
     env->eflags &= ~(TF_MASK | RF_MASK);
     env->eip = env->uintr_handler;
     switch_uif(env, false);
 }
 
-bool in_uiret_called = false;
-bool recognized = false;
-void helper_uiret(CPUX86State *env){
-    in_uiret_called = true;
-    recognized = false;
-    target_ulong temprip, temprfalgs, temprsp;
-    // env->regs[R_ESP] &= ~0xfLL; /* align stack */
-    target_ulong esp = env->regs[R_ESP];
-    // POPQ(esp, uirrv);
+void helper_uintr_check(CPUX86State *env)
+{
+    if (uintr_deliverable(env)) {
+        helper_rrnzero(env);
+    }
+}
+
+void helper_uiret(CPUX86State *env)
+{
+    target_ulong temprip, temprfalgs, temprsp, esp;
+    int shift;
+    int64_t sext;
+
+    if (!uintr_insn_available(env)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    }
+
+    esp = env->regs[R_ESP];
     POPQ(esp, temprip);
     POPQ(esp, temprfalgs);
     POPQ(esp, temprsp);
+
+    shift = (env->cr[4] & CR4_LA57_MASK) ? 56 : 47;
+    sext = (int64_t)temprip >> shift;
+    if (sext != 0 && sext != -1) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+
     env->eip = temprip;
     env->regs[R_ESP] = temprsp;
-    env->eflags = (env->eflags & ~0x254dd5) |(temprfalgs & 0x254dd5);
-    qemu_log("XXXuiret \n");
+    cpu_load_eflags(env, temprfalgs, 0x254dd5);
     switch_uif(env, true);
+
+    /* UIF is now set: deliver any other pending user interrupt. */
+    helper_uintr_check(env);
 }
 
-static void helper_clear_eoi(CPUX86State *env){
+#else /* !TARGET_X86_64 */
+
+static bool uintr_deliverable(CPUX86State *env)
+{
+    return false;
+}
+
+void helper_rrnzero(CPUX86State *env)
+{
+}
+
+void helper_uintr_check(CPUX86State *env)
+{
+}
+
+void helper_uiret(CPUX86State *env)
+{
+    raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+}
+
+#endif /* TARGET_X86_64 */
+
+static void helper_clear_eoi(CPUX86State *env)
+{
     DeviceState *dev = cpu_get_current_apic();
     apic_clear_eoi(dev);
+}
+
+/*
+ * Process a user-interrupt notification: move PIR bits into UIRR and clear
+ * the ON bit.  Returns true if new request bits were posted.
+ */
+static bool uintr_process_notification(CPUX86State *env)
+{
+    CPUState *cs = env_cpu(env);
+    uintr_upid upid;
+    hwaddr upid_pa;
+    bool locked, pending = false;
+    int err;
+
+    if (!(env->cr[4] & CR4_UINTR_MASK) || env->uintr_pd == 0) {
+        return false;
+    }
+
+    err = x86_uintr_v2p(cs, env->uintr_pd, MMU_DATA_STORE, &upid_pa);
+    if (err) {
+        return false;
+    }
+
+    locked = !qemu_mutex_iothread_locked();
+    if (locked) {
+        qemu_mutex_lock_iothread();
+    }
+    cpu_physical_memory_rw(upid_pa, &upid, sizeof(upid), false);
+    if ((upid.nc.status & ~0x3) || upid.nc.reserved1 || upid.nc.reserved2) {
+        if (locked) {
+            qemu_mutex_unlock_iothread();
+        }
+        return false;
+    }
+    if (upid.puir) {
+        env->uintr_rr |= upid.puir;
+        upid.puir = 0;
+        pending = true;
+    }
+    upid.nc.status &= ~1; /* clear ON */
+    cpu_physical_memory_rw(upid_pa, &upid, sizeof(upid), true);
+    if (locked) {
+        qemu_mutex_unlock_iothread();
+    }
+    return pending;
 }
 
 
 
 /* 64 bit interrupt */
 #define UINTR_UINV 0xec
-static int rrzero_count = 0;
 static void do_interrupt64(CPUX86State *env, int intno, int is_int,
                            int error_code, target_ulong next_eip, int is_hw) // 在用户态中断中 is_hw = 1 !!! ???？？？
 {
@@ -968,47 +1077,19 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
     } else {
         old_eip = env->eip;
     }
-    bool send = false;
-    if(intno == UINTR_UINV ){
-        qemu_log("receive, cur core:%d\n",get_apic_id(cpu_get_current_apic()));
-        recognized = true;
-        cpl = env->hflags & HF_CPL_MASK;
-        if(!uif_enable(env)){
-            DeviceState *dev = cpu_get_current_apic();
-            int id = get_apic_id(dev);
-            qemu_log("--uif zero,prev:%d | id:%d return\n",cpl, id);
-            rrzero_count +=1; 
-            if(rrzero_count > 2000){
-                qemu_log("too many zeros, exit\n");
-                exit(2);
-            }
+    if (intno == UINTR_UINV && (env->cr[4] & CR4_UINTR_MASK)) {
+        /*
+         * Notification: always post PIR into UIRR and clear ON, even when
+         * the CPU is not at CPL3 or UIF is clear.  Delivery is deferred to
+         * the next instruction boundary that satisfies the UINTR conditions.
+         */
+        uintr_process_notification(env);
+        if (uintr_deliverable(env)) {
             helper_clear_eoi(env);
+            helper_rrnzero(env);
             return;
         }
-
-        if(cpl != 3){
-            //查看当前的权级
-            DeviceState *dev = cpu_get_current_apic();
-            int id = get_apic_id(dev);
-            helper_clear_eoi(env);
-            qemu_log("perv: %d | id:%d not in user mode return\n", cpl,id);
-            return;
-        }
-        CPUState *cs = env_cpu(env);
-        uint64_t upid_phyaddress = get_hphys2(cs, env->uintr_pd, MMU_DATA_LOAD, NULL);
-        uintr_upid upid;
-        cpu_physical_memory_rw(upid_phyaddress, &upid, 16, false);
-        upid.nc.status &= (~1); // clear on
-        if(upid.puir != 0){
-            env->uintr_rr = upid.puir;
-            upid.puir = 0; // clear puir
-            send = true;
-        }
-        cpu_physical_memory_rw(upid_phyaddress, &upid, 16, true);  // write back
-        helper_clear_eoi(env);
-        if(send)helper_rrnzero(env);
-        else qemu_log("do not go to handler\n");
-        return;
+        /* Otherwise let the guest IDT handle vector 0xEC. */
     }
 
     dt = &env->idt;

@@ -18,6 +18,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/thread.h"
+#include "qemu/main-loop.h"
 #include "hw/i386/apic_internal.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/ioapic.h"
@@ -737,9 +738,7 @@ static void apic_send_msi(MSIMessage *msi)
     /* XXX: Ignore redirection hint. */
     apic_deliver_irq(dest, dest_mode, delivery, vector, trigger_mode);
 }
-extern bool recognized;
-static void apic_mem_write(void *opaque, hwaddr addr, uint64_t val,
-                           unsigned size)
+static void apic_mem_write(void *opaque, hwaddr addr, uint64_t val,                           unsigned size)
 {
     //if(Debug)printf("apic mem write called\n"); // 改
     DeviceState *dev;
@@ -950,57 +949,29 @@ int get_apic_id(DeviceState *dev){
     return s->id;
 }
 
-static void apic_deliver2(uint8_t dest, uint8_t dest_mode,
-                         uint8_t delivery_mode, uint8_t vector_num,
-                         uint8_t trigger_mode) // delivery mode APIC_DM_FIXED  dest mode: 0 , trigger_mode  trigger: APIC_TRIGGER_EDGE
+void send_ipi(uint32_t ndst, uint8_t nv)
 {
-    APICCommonState *s = local_apics[dest];
     uint32_t deliver_bitmask[MAX_APIC_WORDS];
-    int dest_shorthand = (s->icr[0] >> 18) & 3;
-    APICCommonState *apic_iter;
-    switch (dest_shorthand) {
-    case 0:
-        apic_get_delivery_bitmask(deliver_bitmask, dest, dest_mode);
-        break;
-    case 1:
-        memset(deliver_bitmask, 0x00, sizeof(deliver_bitmask));
-        apic_set_bit(deliver_bitmask, s->id);
-        break;
-    case 2:
-        memset(deliver_bitmask, 0xff, sizeof(deliver_bitmask));
-        break;
-    case 3:
-        memset(deliver_bitmask, 0xff, sizeof(deliver_bitmask));
-        apic_reset_bit(deliver_bitmask, s->id);
-        break;
+    uint32_t dest = (ndst >> 8) & 0xff; /* xAPIC NDST encoding */
+    bool locked;
+    int idx;
+
+    idx = apic_find_dest(dest);
+    if (idx < 0) {
+        return;
     }
 
-    switch (delivery_mode) {
-        case APIC_DM_INIT:
-            {
-                int trig_mode = (s->icr[0] >> 15) & 1;
-                int level = (s->icr[0] >> 14) & 1;
-                if (level == 0 && trig_mode == 1) {
-                    foreach_apic(apic_iter, deliver_bitmask,
-                                 apic_iter->arb_id = apic_iter->id );
-                    return;
-                }
-            }
-            break;
+    memset(deliver_bitmask, 0, sizeof(deliver_bitmask));
+    apic_set_bit(deliver_bitmask, idx);
 
-        case APIC_DM_SIPI:
-            foreach_apic(apic_iter, deliver_bitmask,
-                         apic_startup(apic_iter, vector_num) );
-            return;
+    locked = !qemu_mutex_iothread_locked();
+    if (locked) {
+        qemu_mutex_lock_iothread();
     }
-
-    apic_bus_deliver(deliver_bitmask, delivery_mode, vector_num, trigger_mode);
-}
-
-void send_ipi(uint8_t dest, uint8_t nv){
-    qemu_mutex_lock_iothread();
-    apic_deliver2(dest, 0 ,APIC_DM_FIXED, nv, APIC_TRIGGER_EDGE);
-    qemu_mutex_unlock_iothread();
+    apic_bus_deliver(deliver_bitmask, APIC_DM_FIXED, nv, APIC_TRIGGER_EDGE);
+    if (locked) {
+        qemu_mutex_unlock_iothread();
+    }
 }
 
 type_init(apic_register_types)

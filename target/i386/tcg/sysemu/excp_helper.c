@@ -349,18 +349,22 @@ hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
 }
 
 
-hwaddr get_hphys2(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
-                        int *prot)
+int x86_uintr_v2p(CPUState *cs, hwaddr vaddr, MMUAccessType access_type,
+                  hwaddr *paddr)
 {
     CPUX86State *env = &X86_CPU(cs)->env;
     int page_size;
     int next_prot;
-    hwaddr hphys;
-    mmu_translate(cs, gphys, get_hphys, env->cr[3], access_type,
-                                   MMU_KNOSMAP_IDX , get_pg_mode(env) ,
-                                   &hphys, &page_size, &next_prot);
-    // qemu_log("exit info: %d next prot: 0x%x\n", exit_info, next_prot);
-    return hphys;
+    int error_code;
+
+    error_code = mmu_translate(cs, vaddr, get_hphys, env->cr[3], access_type,
+                               MMU_KNOSMAP_IDX, get_pg_mode(env),
+                               paddr, &page_size, &next_prot);
+    if (error_code == PG_ERROR_OK) {
+        return 0;
+    }
+    env->cr[2] = vaddr;
+    return error_code;
 }
 
 /* return value:

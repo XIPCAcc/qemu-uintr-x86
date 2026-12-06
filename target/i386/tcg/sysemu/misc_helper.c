@@ -27,7 +27,6 @@
 #include "tcg/helper-tcg.h"
 #include "exec/log.h"
 #include <stdio.h>
-static bool Debug = true;
 
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
 {
@@ -230,10 +229,6 @@ void helper_wrmsr(CPUX86State *env)
     // ？？？ 改wrmsr
     case MSR_IA32_UINTR_RR:
         env->uintr_rr = val;
-        if(val!= 0){
-            if(Debug)qemu_log("getting rr not zero get into helper rr:%ld\n",val);
-            helper_rrnzero(env);
-        }
         break;
     case MSR_IA32_UINTR_HANDLER:
         env->uintr_handler = val;
@@ -242,14 +237,22 @@ void helper_wrmsr(CPUX86State *env)
         env->uintr_stackadjust = val;
         break;
     case MSR_IA32_UINTR_MISC:
-        env->uintr_misc = val;
+        /* Bit 63 is UIF; keep it in the dedicated flag. */
+        env->uintr_misc = val & ~(1ULL << 63);
+        env->uintr_uif = (val >> 63) & 1;
         break;
     case MSR_IA32_UINTR_PD:
         env->uintr_pd = val;
         break;
     case MSR_IA32_UINTR_TT:
-        qemu_log("write tt %lx  core:%d\n", val,get_apic_id(cpu_get_current_apic()));
         env->uintr_tt = val;
+        break;
+    case MSR_IA32_XSS:
+        if (!(env->features[FEAT_XSAVE] & CPUID_XSAVE_XSAVES) ||
+            (val & ~env->xss_mask)) {
+            goto error;
+        }
+        env->xss = val;
         break;
     case MSR_MTRRphysBase(0):
     case MSR_MTRRphysBase(1):
@@ -411,13 +414,16 @@ void helper_rdmsr(CPUX86State *env)
         val = env->uintr_stackadjust;
         break;
     case MSR_IA32_UINTR_MISC:
-        val = env->uintr_misc;
+        val = env->uintr_misc | ((uint64_t)(env->uintr_uif != 0) << 63);
         break;
     case MSR_IA32_UINTR_PD:
         val = env->uintr_pd;
         break;
     case MSR_IA32_UINTR_TT:
         val = env->uintr_tt;
+        break;
+    case MSR_IA32_XSS:
+        val = env->xss;
         break;
     case MSR_SMI_COUNT:
         val = env->msr_smi_count;

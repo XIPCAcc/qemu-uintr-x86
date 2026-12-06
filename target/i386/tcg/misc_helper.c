@@ -19,9 +19,12 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
+#include "exec/cpu-common.h"
+#include "exec/memory.h"
 #include "helper-tcg.h"
 #include "hw/pci/msi.h"
 //改
@@ -81,55 +84,76 @@ void helper_rdtsc(CPUX86State *env) // ？？？ 读取时间相关的函数
 
 
 #define UPID_ON 1
-void helper_senduipi(CPUX86State *env ,int reg_index){
+
+void helper_senduipi(CPUX86State *env, int reg)
+{
     uint32_t uittsz = (uint32_t)env->uintr_misc;
-    int uitte_index = env->regs[R_EAX];
-    if(reg_index == 244){
-        uitte_index = env->regs[R_R12];
-        // qemu_log("read from r12, index :%d\n", uitte_index);
+    uint64_t uitte_index = env->regs[reg];
+    uint64_t uitt_base, uitt_pa, upid_pa;
+    uintr_uitt_entry uitte;
+    uintr_upid upid;
+    bool sendNotify, locked;
+    int err, i;
+
+    if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_UINTR) ||
+        !(env->cr[4] & CR4_UINTR_MASK) || !(env->uintr_tt & 1)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
-    if (uitte_index > uittsz){
-        raise_exception_ra(env, EXCP0D_GPF, GETPC());
+    if (uitte_index > uittsz) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
-    qemu_log("uitte index:%d\n", uitte_index);
 
-    CPUState *cs = env_cpu(env);
+    uitt_base = env->uintr_tt & ~(target_ulong)1;
+    err = x86_uintr_v2p(env_cpu(env), uitt_base + (uitte_index << 4),
+                        MMU_DATA_LOAD, &uitt_pa);
+    if (err) {
+        raise_exception_err_ra(env, EXCP0E_PAGE, err, GETPC());
+    }
+    cpu_physical_memory_rw(uitt_pa, &uitte, sizeof(uitte), false);
 
-    // read tempUITTE from 16 bytes at UITTADDR+ (reg « 4);
-    uint64_t uitt_phyaddress = get_hphys2(cs, (env->uintr_tt>>3)<<3 , MMU_DATA_LOAD, NULL);
-    struct uintr_uitt_entry uitte;
-    cpu_physical_memory_rw(uitt_phyaddress + (uitte_index<<4), &uitte, 16,false);
+    if (!(uitte.valid & 1) || (uitte.valid & 0xfe) ||
+        uitte.user_vec >= 64 || (uitte.target_upid_addr & 0x3f)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+    for (i = 0; i < ARRAY_SIZE(uitte.reserved); i++) {
+        if (uitte.reserved[i]) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+    }
 
-    // read tempUPID from 16 bytes at tempUITTE.UPIDADDR;// under lock
-    qemu_mutex_lock_iothread();
-    uint64_t upid_phyaddress = get_hphys2(cs, uitte.target_upid_addr, MMU_DATA_LOAD, NULL);
-    qemu_log("uitt addr: 0x%lx  upid addr: 0x%lx\n", env->uintr_tt, uitte.target_upid_addr); 
-    struct uintr_upid upid;
-    cpu_physical_memory_rw(upid_phyaddress, &upid, 16, false);
-    // tempUPID.PIR[tempUITTE.UV] := 1;
-    upid.puir |= 1<<uitte.user_vec;
-    
-    bool sendNotify;
-    //IF tempUPID.SN = tempUPID.ON = 0
-    if((upid.nc.status&0x11) == 0){
-    //THEN  tempUPID.ON := 1;   sendNotify := 1;
+    err = x86_uintr_v2p(env_cpu(env), uitte.target_upid_addr,
+                        MMU_DATA_STORE, &upid_pa);
+    if (err) {
+        raise_exception_err_ra(env, EXCP0E_PAGE, err, GETPC());
+    }
+
+    locked = !qemu_mutex_iothread_locked();
+    if (locked) {
+        qemu_mutex_lock_iothread();
+    }
+    cpu_physical_memory_rw(upid_pa, &upid, sizeof(upid), false);
+    if ((upid.nc.status & ~0x3) || upid.nc.reserved1 || upid.nc.reserved2) {
+        if (locked) {
+            qemu_mutex_unlock_iothread();
+        }
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+
+    upid.puir |= 1ULL << uitte.user_vec;
+    if ((upid.nc.status & 0x3) == 0) {
         upid.nc.status |= UPID_ON;
         sendNotify = true;
-    }else{ // ELSE sendNotify := 0;
+    } else {
         sendNotify = false;
     }
-    //write tempUPID to 16 bytes at tempUITTE.UPIDADDR;// release lock
-    cpu_physical_memory_rw(upid_phyaddress, &upid, 16, true);
-    qemu_mutex_unlock_iothread();
-
-    qemu_log("senduipi core: %d uitte index:%d  dist core: %d ifsend: %d, nv: %d\n", get_apic_id(cpu_get_current_apic()), uitte_index, upid.nc.ndst >> 8, sendNotify,upid.nc.nv);
-
-    if(sendNotify){
-        uint8_t realdst = upid.nc.ndst >> 8;
-        send_ipi(realdst, upid.nc.nv);
+    cpu_physical_memory_rw(upid_pa, &upid, sizeof(upid), true);
+    if (locked) {
+        qemu_mutex_unlock_iothread();
     }
 
-
+    if (sendNotify) {
+        send_ipi(upid.nc.ndst, upid.nc.nv);
+    }
 }
 
 

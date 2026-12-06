@@ -109,6 +109,7 @@ static void tcg_cpu_xsave_init(void)
     XO(XSTATE_ZMM_Hi256_BIT, zmm_hi256_state);
     XO(XSTATE_Hi16_ZMM_BIT, hi16_zmm_state);
     XO(XSTATE_PKRU_BIT, pkru_state);
+    XO(XSTATE_UINTR_BIT, uintr_state);
 
 #undef XO
 }

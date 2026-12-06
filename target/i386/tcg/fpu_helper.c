@@ -2596,14 +2596,16 @@ static void do_xsave_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     cpu_stq_data_ra(env, ptr, env->pkru, ra);
 }
 
-static void do_xsave_uintr(CPUX86State *env, target_ulong ptr, uintptr_t ra){ //改
-    qemu_log("do xsave uintr called\n");
+static void do_xsave_uintr(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+{
+    uint64_t misc = env->uintr_misc | ((uint64_t)(env->uintr_uif != 0) << 63);
+
     cpu_stq_data_ra(env, ptr, env->uintr_handler, ra);
-    cpu_stq_data_ra(env, ptr+8, env->uintr_stackadjust, ra);
-    cpu_stq_data_ra(env, ptr+16, env->uintr_misc, ra);
-    cpu_stq_data_ra(env, ptr+24, env->uintr_pd, ra);
-    cpu_stq_data_ra(env, ptr+32, env->uintr_rr, ra);
-    cpu_stq_data_ra(env, ptr+40, env->uintr_tt, ra);
+    cpu_stq_data_ra(env, ptr + 8, env->uintr_stackadjust, ra);
+    cpu_stq_data_ra(env, ptr + 16, misc, ra);
+    cpu_stq_data_ra(env, ptr + 24, env->uintr_pd, ra);
+    cpu_stq_data_ra(env, ptr + 32, env->uintr_rr, ra);
+    cpu_stq_data_ra(env, ptr + 40, env->uintr_tt, ra);
 }
 
 static void do_fxsave(CPUX86State *env, target_ulong ptr, uintptr_t ra)
@@ -2647,11 +2649,36 @@ static uint64_t get_xinuse(CPUX86State *env)
     return inuse;
 }
 
-static bool Debug = true;
-static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
-                     uint64_t inuse, uint64_t opt, uintptr_t ra) // xsave 入口
+/*
+ * Offset of an xstate component in the compacted (XSAVES/XRSTORS) layout.
+ * Component i is placed after component i-1, respecting the 64-byte
+ * alignment flag enumerated in CPUID.0xD:i.ECX[1].
+ */
+static uint32_t xsave_compact_offset(uint64_t mask, int bit)
 {
-    uint64_t old_bv, new_bv;
+    uint32_t off = offsetof(X86XSaveArea, header) + sizeof(X86XSaveHeader);
+    int i;
+
+    for (i = 2; i < ARRAY_SIZE(x86_ext_save_areas); i++) {
+        if (!(mask & (1ULL << i))) {
+            continue;
+        }
+        if (x86_ext_save_areas[i].ecx & ESA_FEATURE_ALIGN64_MASK) {
+            off = ROUND_UP(off, 64);
+        }
+        if (i == bit) {
+            return off;
+        }
+        off += x86_ext_save_areas[i].size;
+    }
+    return 0;
+}
+
+static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
+                     uint64_t inuse, uint64_t opt, uintptr_t ra,
+                     bool compacted)
+{
+    uint64_t old_bv, new_bv, saved;
     /* The OS must have enabled XSAVE.  */
     if (!(env->cr[4] & CR4_OSXSAVE_MASK)) {
         raise_exception_ra(env, EXCP06_ILLOP, ra);
@@ -2662,9 +2689,17 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
 
-    /* Never save anything not enabled by XCR0.  */
-    rfbm &= env->xcr0;
+    /* Never save anything not enabled by XCR0 (and IA32_XSS for XSAVES). */
+    if (compacted) {
+        rfbm &= env->xcr0 | env->xss;
+    } else {
+        rfbm &= env->xcr0;
+    }
     opt &= rfbm;
+    saved = rfbm;
+
+#define XOFF(bit, field) \
+    (compacted ? xsave_compact_offset(saved, bit) : XO(field))
 
     if (opt & XSTATE_FP_MASK) {
         do_xsave_fpu(env, ptr, ra);
@@ -2677,35 +2712,47 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
         do_xsave_sse(env, ptr, ra);
     }
     if (opt & XSTATE_BNDREGS_MASK) {
-        do_xsave_bndregs(env, ptr + XO(bndreg_state), ra);
+        do_xsave_bndregs(env, ptr + XOFF(XSTATE_BNDREGS_BIT, bndreg_state), ra);
     }
     if (opt & XSTATE_BNDCSR_MASK) {
-        do_xsave_bndcsr(env, ptr + XO(bndcsr_state), ra);
+        do_xsave_bndcsr(env, ptr + XOFF(XSTATE_BNDCSR_BIT, bndcsr_state), ra);
     }
     if (opt & XSTATE_PKRU_MASK) {
-        do_xsave_pkru(env, ptr + XO(pkru_state), ra);
+        do_xsave_pkru(env, ptr + XOFF(XSTATE_PKRU_BIT, pkru_state), ra);
     }
-    // 改
     if (opt & XSTATE_UINTR_MASK) {
-        if(Debug)qemu_log("do xsave saving uintr componments !!!!\n"); // 改 xsave
-        do_xsave_uintr(env, ptr + XO(uintr_state), ra);
+        do_xsave_uintr(env, ptr + XOFF(XSTATE_UINTR_BIT, uintr_state), ra);
     }
 
-    /* Update the XSTATE_BV field.  */
-    old_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
-    new_bv = (old_bv & ~rfbm) | (inuse & rfbm);
-    cpu_stq_data_ra(env, ptr + XO(header.xstate_bv), new_bv, ra);
+    if (compacted) {
+        /* XSAVES always uses the compacted format.  */
+        cpu_stq_data_ra(env, ptr + XO(header.xstate_bv), 0, ra);
+        cpu_stq_data_ra(env, ptr + XO(header.xcomp_bv),
+                        saved | (1ULL << 63), ra);
+        cpu_stq_data_ra(env, ptr + XO(header.reserve0), 0, ra);
+    } else {
+        /* Update the XSTATE_BV field.  */
+        old_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
+        new_bv = (old_bv & ~rfbm) | (inuse & rfbm);
+        cpu_stq_data_ra(env, ptr + XO(header.xstate_bv), new_bv, ra);
+    }
+#undef XOFF
 }
 
 void helper_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 {
-    do_xsave(env, ptr, rfbm, get_xinuse(env), -1, GETPC());
+    do_xsave(env, ptr, rfbm, get_xinuse(env), -1, GETPC(), false);
 }
 
 void helper_xsaveopt(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 {
     uint64_t inuse = get_xinuse(env);
-    do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
+    do_xsave(env, ptr, rfbm, inuse, inuse, GETPC(), false);
+}
+
+void helper_xsaves(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    do_xsave(env, ptr, rfbm, rfbm, rfbm, GETPC(), true);
 }
 
 static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
@@ -2780,25 +2827,29 @@ static void do_xrstor_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     env->pkru = cpu_ldq_data_ra(env, ptr, ra);
 }
 
-static void do_xrstor_uintr(CPUX86State *env, target_ulong ptr, uintptr_t ra){ //改
-    qemu_log("do xrstror uintr called\n");
+static void do_xrstor_uintr(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+{
+    uint64_t misc;
+
     env->uintr_handler = cpu_ldq_data_ra(env, ptr, ra);
-    env->uintr_stackadjust = cpu_ldq_data_ra(env, ptr+8, ra);
-    // env->uintr_misc = cpu_ldq_data_ra(env, ptr+16, ra);
-    uint64_t tmp = cpu_ldq_data_ra(env, ptr+16, ra);
-    env->uintr_misc = (tmp <<1) >>1; // 最高位清零
-    env->uintr_pd = cpu_ldq_data_ra(env, ptr+24, ra);
-    env->uintr_rr = cpu_ldq_data_ra(env, ptr+32, ra);
-    env->uintr_tt = cpu_ldq_data_ra(env, ptr+40, ra);
+    env->uintr_stackadjust = cpu_ldq_data_ra(env, ptr + 8, ra);
+    misc = cpu_ldq_data_ra(env, ptr + 16, ra);
+    env->uintr_misc = misc & ~(1ULL << 63);
+    env->uintr_uif = (misc >> 63) & 1;
+    env->uintr_pd = cpu_ldq_data_ra(env, ptr + 24, ra);
+    env->uintr_rr = cpu_ldq_data_ra(env, ptr + 32, ra);
+    env->uintr_tt = cpu_ldq_data_ra(env, ptr + 40, ra);
 }
 
-static void clear_uintr_reg(CPUX86State *env){ // 改
-    env->uintr_handler=0;
-    env->uintr_stackadjust=0;
-    env->uintr_misc=0;
-    env->uintr_pd=0;
-    env->uintr_rr=0;
-    env->uintr_tt=0;
+static void clear_uintr_reg(CPUX86State *env)
+{
+    env->uintr_handler = 0;
+    env->uintr_stackadjust = 0;
+    env->uintr_misc = 0;
+    env->uintr_pd = 0;
+    env->uintr_rr = 0;
+    env->uintr_tt = 0;
+    env->uintr_uif = 0;
 }
 
 static void do_fxrstor(CPUX86State *env, target_ulong ptr, uintptr_t ra)
@@ -2839,12 +2890,10 @@ void cpu_x86_fxrstor(CPUX86State *env, target_ulong ptr)
 }
 #endif
 
-void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+static void do_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
+                      uintptr_t ra, bool compacted)
 {
-    uintptr_t ra = GETPC();
-    uint64_t xstate_bv, xcomp_bv, reserve0;
-
-    rfbm &= env->xcr0;
+    uint64_t xstate_bv, xcomp_bv, reserve0, saved;
 
     /* The OS must have enabled XSAVE.  */
     if (!(env->cr[4] & CR4_OSXSAVE_MASK)) {
@@ -2857,32 +2906,40 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
 
     xstate_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
-
-    if ((int64_t)xstate_bv < 0) {
-        /* FIXME: Compact form.  */
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
-
-    /* Standard form.  */
-
-    /* The XSTATE_BV field must not set bits not present in XCR0.  */
-    if (xstate_bv & ~env->xcr0) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
-
-    /* The XCOMP_BV field must be zero.  Note that, as of the April 2016
-       revision, the description of the XSAVE Header (Vol 1, Sec 13.4.2)
-       describes only XCOMP_BV, but the description of the standard form
-       of XRSTOR (Vol 1, Sec 13.8.1) checks bytes 23:8 for zero, which
-       includes the next 64-bit field.  */
     xcomp_bv = cpu_ldq_data_ra(env, ptr + XO(header.xcomp_bv), ra);
-    reserve0 = cpu_ldq_data_ra(env, ptr + XO(header.reserve0), ra);
-    if (xcomp_bv || reserve0) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
+
+    if (compacted) {
+        if (!(xcomp_bv >> 63)) {
+            raise_exception_ra(env, EXCP0D_GPF, ra);
+        }
+        saved = xcomp_bv & ~(1ULL << 63);
+        if (saved & ~(env->xcr0 | env->xss)) {
+            raise_exception_ra(env, EXCP0D_GPF, ra);
+        }
+    } else {
+        if ((int64_t)xstate_bv < 0) {
+            /* Compacted form requires XRSTORS.  */
+            raise_exception_ra(env, EXCP0D_GPF, ra);
+        }
+        /* The XSTATE_BV field must not set bits not present in XCR0.  */
+        if (xstate_bv & ~env->xcr0) {
+            raise_exception_ra(env, EXCP0D_GPF, ra);
+        }
+        /* The XCOMP_BV field must be zero in the standard form.  */
+        reserve0 = cpu_ldq_data_ra(env, ptr + XO(header.reserve0), ra);
+        if (xcomp_bv || reserve0) {
+            raise_exception_ra(env, EXCP0D_GPF, ra);
+        }
+        saved = xstate_bv;
     }
+
+    rfbm &= compacted ? (env->xcr0 | env->xss) : env->xcr0;
+
+#define XOFF(bit, field) \
+    (compacted ? xsave_compact_offset(saved, bit) : XO(field))
 
     if (rfbm & XSTATE_FP_MASK) {
-        if (xstate_bv & XSTATE_FP_MASK) {
+        if (saved & XSTATE_FP_MASK) {
             do_xrstor_fpu(env, ptr, ra);
         } else {
             do_fninit(env);
@@ -2893,7 +2950,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         /* Note that the standard form of XRSTOR loads MXCSR from memory
            whether or not the XSTATE_BV bit is set.  */
         do_xrstor_mxcsr(env, ptr, ra);
-        if (xstate_bv & XSTATE_SSE_MASK) {
+        if (saved & XSTATE_SSE_MASK) {
             do_xrstor_sse(env, ptr, ra);
         } else {
             /* ??? When AVX is implemented, we may have to be more
@@ -2902,8 +2959,9 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         }
     }
     if (rfbm & XSTATE_BNDREGS_MASK) {
-        if (xstate_bv & XSTATE_BNDREGS_MASK) {
-            do_xrstor_bndregs(env, ptr + XO(bndreg_state), ra);
+        if (saved & XSTATE_BNDREGS_MASK) {
+            do_xrstor_bndregs(env, ptr + XOFF(XSTATE_BNDREGS_BIT, bndreg_state),
+                              ra);
             env->hflags |= HF_MPX_IU_MASK;
         } else {
             memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
@@ -2911,8 +2969,9 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         }
     }
     if (rfbm & XSTATE_BNDCSR_MASK) {
-        if (xstate_bv & XSTATE_BNDCSR_MASK) {
-            do_xrstor_bndcsr(env, ptr + XO(bndcsr_state), ra);
+        if (saved & XSTATE_BNDCSR_MASK) {
+            do_xrstor_bndcsr(env, ptr + XOFF(XSTATE_BNDCSR_BIT, bndcsr_state),
+                             ra);
         } else {
             memset(&env->bndcs_regs, 0, sizeof(env->bndcs_regs));
         }
@@ -2920,8 +2979,8 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_PKRU_MASK) {
         uint64_t old_pkru = env->pkru;
-        if (xstate_bv & XSTATE_PKRU_MASK) {
-            do_xrstor_pkru(env, ptr + XO(pkru_state), ra);
+        if (saved & XSTATE_PKRU_MASK) {
+            do_xrstor_pkru(env, ptr + XOFF(XSTATE_PKRU_BIT, pkru_state), ra);
         } else {
             env->pkru = 0;
         }
@@ -2930,13 +2989,24 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
             tlb_flush(cs);
         }
     }
-    if (rfbm & XSTATE_UINTR_MASK){ // 改
-        if (xstate_bv & XSTATE_UINTR_MASK) {
-            do_xrstor_uintr(env, ptr + XO(uintr_state), ra);
+    if (rfbm & XSTATE_UINTR_MASK) {
+        if (saved & XSTATE_UINTR_MASK) {
+            do_xrstor_uintr(env, ptr + XOFF(XSTATE_UINTR_BIT, uintr_state), ra);
         } else {
             clear_uintr_reg(env);
         }
     }
+#undef XOFF
+}
+
+void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    do_xrstor(env, ptr, rfbm, GETPC(), false);
+}
+
+void helper_xrstors(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    do_xrstor(env, ptr, rfbm, GETPC(), true);
 }
 
 #undef XO
